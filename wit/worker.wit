@@ -1,0 +1,6 @@
+package demo:worker@1.0.0;
+
+world worker {
+    import report-progress: func(step: u32);
+    export do-work: func(total-steps: u32);
+}
