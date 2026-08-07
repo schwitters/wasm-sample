@@ -3,41 +3,28 @@
 #include <vector>
 #include <string>
 #include <format>
-#include <stdexcept>
 #include <cstring>
+#include <filesystem>
 #include <wasmtime.h>
+
+class [[nodiscard]] Status {
+public:
+    static Status Ok() { return Status(); }
+    static Status Error(std::string message) { return Status(std::move(message)); }
+
+    bool ok() const { return message_.empty(); }
+    const std::string& message() const { return message_; }
+
+private:
+    Status() = default;
+    explicit Status(std::string message) : message_(std::move(message)) {}
+
+    std::string message_;
+};
 
 class WasmProcessor {
 public:
-    WasmProcessor() {
-        // Create engine configuration
-        config_ = wasm_config_new();
-        if (!config_) {
-            throw std::runtime_error("Failed to create Wasmtime config");
-        }
-        // Enable component model
-        wasmtime_config_wasm_component_model_set(config_, true);
-
-        // Create engine
-        engine_ = wasm_engine_new_with_config(config_);
-        config_ = nullptr; // Engine takes ownership of config
-        if (!engine_) {
-            throw std::runtime_error("Failed to create Wasmtime engine");
-        }
-
-        // Create store
-        store_ = wasmtime_store_new(engine_, this, nullptr);
-        if (!store_) {
-            throw std::runtime_error("Failed to create Wasmtime store");
-        }
-        context_ = wasmtime_store_context(store_);
-
-        // Create linker
-        linker_ = wasmtime_component_linker_new(engine_);
-        if (!linker_) {
-            throw std::runtime_error("Failed to create Wasmtime component linker");
-        }
-    }
+    WasmProcessor() = default;
 
     ~WasmProcessor() {
         if (component_) {
@@ -58,10 +45,42 @@ public:
     WasmProcessor(const WasmProcessor&) = delete;
     WasmProcessor& operator=(const WasmProcessor&) = delete;
 
-    void register_callbacks() {
+    [[nodiscard]] Status Init() {
+        // Create engine configuration
+        config_ = wasm_config_new();
+        if (!config_) {
+            return Status::Error("Failed to create Wasmtime config");
+        }
+        // Enable component model
+        wasmtime_config_wasm_component_model_set(config_, true);
+
+        // Create engine
+        engine_ = wasm_engine_new_with_config(config_);
+        config_ = nullptr; // Engine takes ownership of config
+        if (!engine_) {
+            return Status::Error("Failed to create Wasmtime engine");
+        }
+
+        // Create store
+        store_ = wasmtime_store_new(engine_, this, nullptr);
+        if (!store_) {
+            return Status::Error("Failed to create Wasmtime store");
+        }
+        context_ = wasmtime_store_context(store_);
+
+        // Create linker
+        linker_ = wasmtime_component_linker_new(engine_);
+        if (!linker_) {
+            return Status::Error("Failed to create Wasmtime component linker");
+        }
+
+        return Status::Ok();
+    }
+
+    [[nodiscard]] Status RegisterCallbacks() {
         wasmtime_component_linker_instance_t* root_instance = wasmtime_component_linker_root(linker_);
         if (!root_instance) {
-            throw std::runtime_error("Failed to get root instance from linker");
+            return Status::Error("Failed to get root instance from linker");
         }
 
         auto callback = [](void* env,
@@ -73,7 +92,7 @@ public:
                            size_t nresults) -> wasmtime_error_t* {
             auto* self = static_cast<WasmProcessor*>(env);
             if (nargs > 0 && args[0].kind == WASMTIME_COMPONENT_U32) {
-                self->on_progress_reported(args[0].of.u32);
+                self->OnProgressReported(args[0].of.u32);
             }
             return nullptr;
         };
@@ -90,20 +109,22 @@ public:
         wasmtime_component_linker_instance_delete(root_instance);
 
         if (error) {
-            handle_error(error);
+            return TranslateWasmtimeError(error);
         }
+
+        return Status::Ok();
     }
 
-    void load_component(const std::string& filepath) {
+    [[nodiscard]] Status LoadComponent(const std::filesystem::path& filepath) {
         std::ifstream file(filepath, std::ios::binary | std::ios::ate);
         if (!file) {
-            throw std::runtime_error(std::format("Failed to open file: {}", filepath));
+            return Status::Error(std::format("Failed to open file: {}", filepath.string()));
         }
         std::streamsize size = file.tellg();
         file.seekg(0, std::ios::beg);
         std::vector<uint8_t> buffer(size);
         if (!file.read(reinterpret_cast<char*>(buffer.data()), size)) {
-            throw std::runtime_error(std::format("Failed to read file: {}", filepath));
+            return Status::Error(std::format("Failed to read file: {}", filepath.string()));
         }
 
         wasmtime_error_t* error = wasmtime_component_new(
@@ -113,11 +134,13 @@ public:
             &component_
         );
         if (error) {
-            handle_error(error);
+            return TranslateWasmtimeError(error);
         }
+
+        return Status::Ok();
     }
 
-    void instantiate() {
+    [[nodiscard]] Status Instantiate() {
         wasmtime_error_t* error = wasmtime_component_linker_instantiate(
             linker_,
             context_,
@@ -125,11 +148,13 @@ public:
             &instance_
         );
         if (error) {
-            handle_error(error);
+            return TranslateWasmtimeError(error);
         }
+
+        return Status::Ok();
     }
 
-    void run(uint32_t total_steps) {
+    [[nodiscard]] Status Run(uint32_t total_steps) {
         wasmtime_component_export_index_t* export_index = wasmtime_component_get_export_index(
             component_,
             nullptr,
@@ -137,7 +162,7 @@ public:
             std::strlen("do-work")
         );
         if (!export_index) {
-            throw std::runtime_error("Exported function 'do-work' not found in component");
+            return Status::Error("Exported function 'do-work' not found in component");
         }
 
         wasmtime_component_func_t func;
@@ -150,7 +175,7 @@ public:
         wasmtime_component_export_index_delete(export_index);
 
         if (!found) {
-            throw std::runtime_error("Failed to retrieve exported function 'do-work' from instance");
+            return Status::Error("Failed to retrieve exported function 'do-work' from instance");
         }
 
         wasmtime_component_val_t args[1];
@@ -166,22 +191,24 @@ public:
             0
         );
         if (error) {
-            handle_error(error);
+            return TranslateWasmtimeError(error);
         }
+
+        return Status::Ok();
     }
 
-    void on_progress_reported(uint32_t step) {
+    void OnProgressReported(uint32_t step) {
         std::cout << std::format("[Host] progress reported: step {}\n", step) << std::flush;
     }
 
 private:
-    void handle_error(wasmtime_error_t* error) {
+    [[nodiscard]] Status TranslateWasmtimeError(wasmtime_error_t* error) {
         wasm_name_t message;
         wasmtime_error_message(error, &message);
         std::string err_msg(message.data, message.size);
         wasm_byte_vec_delete(&message);
         wasmtime_error_delete(error);
-        throw std::runtime_error(std::format("Wasmtime Error: {}", err_msg));
+        return Status::Error(std::format("Wasmtime Error: {}", err_msg));
     }
 
     wasm_config_t* config_ = nullptr;
@@ -194,24 +221,46 @@ private:
 };
 
 int main(int argc, char* argv[]) {
-    std::string component_path = "worker.wasm";
+    std::filesystem::path component_path = "worker.wasm";
     if (argc > 1) {
         component_path = argv[1];
     }
 
-    try {
-        std::cout << std::format("Initializing WasmProcessor and loading component '{}'...\n", component_path);
-        WasmProcessor processor;
-        processor.register_callbacks();
-        processor.load_component(component_path);
-        processor.instantiate();
-        
-        std::cout << "Starting work (5 steps)...\n";
-        processor.run(5);
-        std::cout << "Work completed successfully!\n";
-    } catch (const std::exception& e) {
-        std::cerr << std::format("Error occurred: {}\n", e.what()) << std::endl;
+    std::cout << std::format("Initializing WasmProcessor and loading component '{}'...\n", component_path.string());
+    
+    WasmProcessor processor;
+    
+    Status status = processor.Init();
+    if (!status.ok()) {
+        std::cerr << std::format("Initialization failed: {}\n", status.message());
         return 1;
     }
+
+    status = processor.RegisterCallbacks();
+    if (!status.ok()) {
+        std::cerr << std::format("Callback registration failed: {}\n", status.message());
+        return 1;
+    }
+
+    status = processor.LoadComponent(component_path);
+    if (!status.ok()) {
+        std::cerr << std::format("Loading component failed: {}\n", status.message());
+        return 1;
+    }
+
+    status = processor.Instantiate();
+    if (!status.ok()) {
+        std::cerr << std::format("Instantiation failed: {}\n", status.message());
+        return 1;
+    }
+    
+    std::cout << "Starting work (5 steps)...\n";
+    status = processor.Run(5);
+    if (!status.ok()) {
+        std::cerr << std::format("Execution failed: {}\n", status.message());
+        return 1;
+    }
+    
+    std::cout << "Work completed successfully!\n";
     return 0;
 }
